@@ -184,6 +184,38 @@ def _estimate_beta(ticker, info_beta, market):
     return None, "unavailable"
 
 
+class _DataGap(Exception):
+    """Required statements are missing; retrying will not help."""
+
+
+def _fast_info(stock, *keys):
+    """Value from yfinance's lighter fast_info endpoint, trying several key spellings."""
+    try:
+        fi = stock.fast_info
+        for k in keys:
+            try:
+                v = fi[k]
+            except Exception:
+                v = getattr(fi, k, None)
+            if _ok(v) and v > 0:
+                return float(v)
+    except Exception:
+        pass
+    return None
+
+
+def _balance_sheet_shares(stock):
+    """Latest reported share count from the balance sheet (last resort)."""
+    try:
+        for df in (stock.quarterly_balance_sheet, stock.balance_sheet):
+            v = _pick(df, ["Ordinary Shares Number", "Share Issued"], "annual")
+            if _ok(v) and v > 0:
+                return float(v)
+    except Exception:
+        pass
+    return None
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_market_data(ticker, market="US", max_retries=3):
     """One pass over yfinance; returns plain python values. Raises (not cached) on repeated failure."""
@@ -191,13 +223,17 @@ def fetch_market_data(ticker, market="US", max_retries=3):
     for attempt in range(max_retries):
         try:
             stock = yf.Ticker(ticker)
-            info = stock.info or {}
+            try:
+                info = stock.info or {}
+            except Exception:
+                info = {}  # Yahoo sometimes rejects the profile call; fall back to other sources below
 
             hist = stock.history(period="5d")  # 5d so holidays/weekends don't give an empty frame
             if hist is not None and not hist.empty:
                 price = float(hist["Close"].dropna().iloc[-1])
             else:
-                price = info.get("currentPrice") or info.get("regularMarketPrice")
+                price = (info.get("currentPrice") or info.get("regularMarketPrice")
+                         or _fast_info(stock, "lastPrice", "last_price"))
 
             fin_q, cf_q = stock.quarterly_financials, stock.quarterly_cashflow
             fin_a, cf_a = stock.financials, stock.cashflow
@@ -219,14 +255,32 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                         rev_hist = [float(v) for v in s.values]
                         break
 
-            # Share count: market cap / price covers ALL share classes (dual-class names such as
-            # GOOGL or BRK-B), whereas Yahoo's sharesOutstanding can cover a single class.
-            market_cap = info.get("marketCap")
-            shares_info = info.get("sharesOutstanding")
+            # Share count. Preferred: market cap / price, which covers ALL share classes (GOOGL, BRK-B).
+            # Yahoo's profile call is often incomplete from shared cloud IPs, so fall back through
+            # fast_info and then the balance sheet instead of failing.
+            market_cap = info.get("marketCap") or _fast_info(stock, "marketCap", "market_cap")
+            shares_info = (info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+                           or _fast_info(stock, "shares"))
             implied = market_cap / price if _ok(market_cap) and _ok(price) and price > 0 else None
-            shares = implied if implied else shares_info
+            shares, shares_source = (implied, "market cap / price") if implied else (None, None)
+            if not shares and _ok(shares_info) and shares_info > 0:
+                shares, shares_source = shares_info, "Yahoo shares outstanding"
+            if not shares:
+                bs_shares = _balance_sheet_shares(stock)
+                if bs_shares:
+                    shares, shares_source = bs_shares, "balance sheet"
+            if _ok(shares) and not _ok(market_cap) and _ok(price):
+                market_cap = shares * price
             share_mismatch = bool(implied and _ok(shares_info) and shares_info > 0
                                   and abs(implied / shares_info - 1) > 0.05)
+
+            # Do not cache or return incomplete data: raising here means the failure is not stored.
+            if not _ok(price) or not _ok(shares) or shares <= 0:
+                raise RuntimeError("Yahoo Finance returned no " + ("price" if not _ok(price) else "share count")
+                                   + " for " + ticker + ". Check the ticker, or try again in a minute "
+                                   "(Yahoo rate-limits shared servers).")
+            if not _ok(rev) or not _ok(fcf):
+                raise _DataGap("revenue or cash-flow statements are unavailable for " + ticker)
 
             beta, beta_source = _estimate_beta(ticker, info.get("beta"), market)
 
@@ -237,6 +291,7 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                 "rev_history": rev_hist,
                 "shares": float(shares) if _ok(shares) else None,
                 "share_mismatch": share_mismatch,
+                "shares_source": shares_source,
                 "market_cap": float(market_cap) if _ok(market_cap) else None,
                 "beta": beta, "beta_source": beta_source,
                 "name": info.get("longName") or info.get("shortName") or ticker,
@@ -244,10 +299,14 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                 "currency": info.get("currency"),
                 "fin_currency": info.get("financialCurrency"),
             }
+        except _DataGap:
+            raise  # missing statements will not appear on retry
         except Exception as e:
             last_err = e
-            time.sleep(2 ** attempt)  # 1s, 2s, 4s backoff (Yahoo rate-limits aggressively)
-    raise RuntimeError(f"{type(last_err).__name__}: {last_err}")
+            if attempt < max_retries - 1:
+                time.sleep(2 ** attempt)  # 1s, 2s backoff (Yahoo rate-limits aggressively)
+    raise RuntimeError(str(last_err) if isinstance(last_err, RuntimeError)
+                       else f"{type(last_err).__name__}: {last_err}")
 
 
 # --------------------------------------------------------------------------- #
@@ -604,6 +663,9 @@ def evaluate_stock(ticker, config_in=None):
     if d["currency"] and d["fin_currency"] and d["currency"] != d["fin_currency"]:
         warnings.append(f"Price currency ({d['currency']}) differs from financial statement currency "
                         f"({d['fin_currency']}), which is common for ADRs. Per-share values are unreliable.")
+    if d.get("shares_source") not in (None, "market cap / price"):
+        warnings.append(f"Share count taken from {d['shares_source']} because Yahoo returned no market cap. "
+                        "Per-share values may be slightly off for dual-class companies.")
     if d.get("share_mismatch"):
         warnings.append("Yahoo's share count differs from market cap / price by more than 5% (often dual-class "
                         "shares). Using market cap / price.")
