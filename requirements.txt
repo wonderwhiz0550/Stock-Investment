@@ -1,0 +1,8 @@
+gradio
+yfinance
+requests
+numpy
+pandas
+scipy
+matplotlib
+google-genai
